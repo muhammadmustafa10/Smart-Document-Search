@@ -1,172 +1,624 @@
-import io
-import pandas as pd
+
+import sys
+from pathlib import Path
+
+# --------------------------------------------------
+# PROJECT PATH CONFIGURATION
+# --------------------------------------------------
+
+ROOT_DIR = Path(__file__).resolve().parent
+
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
 import streamlit as st
+import pandas as pd
+import re
+import hashlib
+import io
+from datetime import datetime
 
-from database.db import (
-    init_db, add_document, list_documents, delete_document,
-    search_history, save_search
-)
-from modules.document_parser import parse_document
-from modules.occurrence_finder import find_all_occurrences
-from modules.result_processor import results_to_dataframe, export_excel
+# --------------------------------------------------
+# DATABASE IMPORT
+# --------------------------------------------------
 
-st.set_page_config(page_title="Smart Document Search", page_icon="📚", layout="wide")
-init_db()
-
-st.title("📚 Smart Document Search")
-st.caption("Upload documents, search every occurrence, and export complete results.")
-
-with st.sidebar:
-    st.header("Navigation")
-    page = st.radio(
-        "Go to",
-        ["Dashboard", "Upload Documents", "Find All Occurrences",
-         "Document Library", "Search History", "Settings"]
+try:
+    from database.db import (
+        init_db,
+        add_document,
+        list_documents,
+        delete_document,
+        search_history,
+        save_search
     )
-    st.divider()
-    st.caption("Local MVP · SQLite database")
+except ImportError as e:
+    st.error(
+        "Database module could not be imported. "
+        "Check that database/db.py and database/__init__.py "
+        "exist in your GitHub repository."
+    )
+    st.code(str(e))
+    st.stop()
 
-docs = list_documents()
+# --------------------------------------------------
+# DOCUMENT PARSER IMPORT
+# --------------------------------------------------
+
+try:
+    from modules.document_parser import extract_document
+except ImportError as e:
+    st.error(
+        "Document parser module could not be imported. "
+        "Check modules/document_parser.py."
+    )
+    st.code(str(e))
+    st.stop()
+
+
+# --------------------------------------------------
+# PAGE CONFIGURATION
+# --------------------------------------------------
+
+st.set_page_config(
+    page_title="Smart Document Search",
+    page_icon="📚",
+    layout="wide"
+)
+
+
+# --------------------------------------------------
+# INITIALIZE DATABASE
+# --------------------------------------------------
+
+try:
+    init_db()
+except Exception as e:
+    st.error(f"Database initialization failed: {e}")
+    st.stop()
+
+
+# --------------------------------------------------
+# HELPER FUNCTIONS
+# --------------------------------------------------
+
+def calculate_hash(file_bytes):
+    """Generate SHA256 hash for duplicate detection."""
+    return hashlib.sha256(file_bytes).hexdigest()
+
+
+def find_all_occurrences(text, keyword, case_sensitive=False):
+    """
+    Find every occurrence of a keyword or phrase.
+    Returns the matched text and character positions.
+    """
+
+    if not keyword:
+        return []
+
+    flags = 0 if case_sensitive else re.IGNORECASE
+
+    pattern = re.compile(re.escape(keyword), flags)
+
+    results = []
+
+    for match in pattern.finditer(text):
+        results.append({
+            "matched_text": match.group(),
+            "start": match.start(),
+            "end": match.end()
+        })
+
+    return results
+
+
+def highlight_text(text, keyword, case_sensitive=False):
+    """Highlight every matching occurrence in a text snippet."""
+
+    if not keyword:
+        return text
+
+    flags = 0 if case_sensitive else re.IGNORECASE
+
+    pattern = re.compile(re.escape(keyword), flags)
+
+    highlighted = pattern.sub(
+        lambda match: f"**{match.group()}**",
+        text
+    )
+
+    return highlighted
+
+
+def get_context(text, start, end, context_length=100):
+    """Return text surrounding a search result."""
+
+    left = max(0, start - context_length)
+    right = min(len(text), end + context_length)
+
+    prefix = "..." if left > 0 else ""
+    suffix = "..." if right < len(text) else ""
+
+    return prefix + text[left:right] + suffix
+
+
+# --------------------------------------------------
+# HEADER
+# --------------------------------------------------
+
+st.title("📚 Smart Document Search System")
+
+st.write(
+    "Upload documents, search keywords, and find "
+    "all occurrences across your document collection."
+)
+
+st.divider()
+
+
+# --------------------------------------------------
+# SIDEBAR
+# --------------------------------------------------
+
+st.sidebar.title("Navigation")
+
+page = st.sidebar.radio(
+    "Select Page",
+    [
+        "Dashboard",
+        "Upload Documents",
+        "Search Documents",
+        "Document Library",
+        "Search History",
+        "About"
+    ]
+)
+
+
+# --------------------------------------------------
+# DASHBOARD
+# --------------------------------------------------
 
 if page == "Dashboard":
+
     st.header("Dashboard")
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Documents in library", len(docs))
-    c2.metric("PDF / Word / Excel / Text", sum(1 for d in docs))
-    c3.metric("Database", "SQLite")
-    st.info(
-        "Upload PDF, DOCX, XLSX, or TXT files. The exact search engine "
-        "checks every indexed text segment and returns every occurrence."
-    )
-    if docs:
-        st.subheader("Recent documents")
-        st.dataframe(
-            pd.DataFrame([{
-                "Document": d["name"], "Type": d["file_type"].upper(),
-                "Size (KB)": round(d["file_size"] / 1024, 1),
-                "Uploaded": d["uploaded_at"]
-            } for d in docs[:10]]),
-            use_container_width=True, hide_index=True
+
+    try:
+        documents = list_documents()
+
+        total_documents = len(documents)
+
+        col1, col2 = st.columns(2)
+
+        col1.metric(
+            "Total Documents",
+            total_documents
         )
+
+        col2.metric(
+            "System Status",
+            "Active"
+        )
+
+        st.subheader("Recent Documents")
+
+        if documents:
+            df = pd.DataFrame(documents)
+            st.dataframe(
+                df,
+                use_container_width=True
+            )
+        else:
+            st.info("No documents uploaded yet.")
+
+    except Exception as e:
+        st.error(f"Dashboard error: {e}")
+
+
+# --------------------------------------------------
+# UPLOAD DOCUMENTS
+# --------------------------------------------------
 
 elif page == "Upload Documents":
+
     st.header("Upload Documents")
-    uploads = st.file_uploader(
-        "Select one or more documents",
+
+    uploaded_files = st.file_uploader(
+        "Choose your documents",
         type=["pdf", "docx", "xlsx", "txt"],
-        accept_multiple_files=True,
-        help="Maximum file size is controlled by Streamlit configuration."
+        accept_multiple_files=True
     )
-    if st.button("Process and save documents", type="primary", disabled=not uploads):
-        progress = st.progress(0)
-        status = st.empty()
-        added, skipped, errors = [], [], []
-        for i, uploaded in enumerate(uploads):
-            try:
-                raw = uploaded.getvalue()
-                parsed = parse_document(uploaded.name, raw)
-                outcome = add_document(
-                    name=uploaded.name,
-                    file_type=uploaded.name.rsplit(".", 1)[-1].lower(),
-                    file_size=len(raw),
-                    file_bytes=raw,
-                    segments=parsed,
-                )
-                if outcome["status"] == "added":
-                    added.append(uploaded.name)
-                else:
-                    skipped.append(uploaded.name)
-            except Exception as exc:
-                errors.append((uploaded.name, str(exc)))
-            progress.progress((i + 1) / len(uploads))
-            status.write(f"Processed {i + 1} of {len(uploads)}")
-        if added:
-            st.success(f"Added {len(added)} document(s): {', '.join(added)}")
-        if skipped:
-            st.warning(f"Skipped duplicate document(s): {', '.join(skipped)}")
-        for name, error in errors:
-            st.error(f"{name}: {error}")
-        st.rerun()
 
-elif page == "Find All Occurrences":
-    st.header("Find All Occurrences")
-    st.write("Enter one or more keywords or phrases. Put each query on a separate line.")
-    query_text = st.text_area(
-        "Keywords / phrases",
-        placeholder="climate change\nartificial intelligence\nrisk assessment",
-        height=110
-    )
-    doc_options = {f'{d["name"]} ({d["id"]})': d["id"] for d in docs}
-    selected = st.multiselect(
-        "Limit search to selected documents (leave empty to search all)",
-        list(doc_options.keys())
-    )
-    case_sensitive = st.checkbox("Case-sensitive search", value=False)
-    if st.button("Find all occurrences", type="primary"):
-        queries = [q.strip() for q in query_text.splitlines() if q.strip()]
-        if not queries:
-            st.warning("Enter at least one keyword or phrase.")
-        elif not docs:
-            st.warning("Upload documents before searching.")
+    if st.button("Upload Documents", type="primary"):
+
+        if not uploaded_files:
+            st.warning("Please select at least one document.")
+
         else:
-            ids = [doc_options[x] for x in selected] if selected else None
-            results = find_all_occurrences(
-                queries, document_ids=ids, case_sensitive=case_sensitive
-            )
-            save_search("\n".join(queries), len(results), "exact")
-            st.session_state["latest_results"] = results
-            st.session_state["latest_queries"] = queries
 
-    results = st.session_state.get("latest_results", [])
-    if results:
-        df = results_to_dataframe(results)
-        matched_docs = df["Document"].nunique() if not df.empty else 0
-        a, b, c = st.columns(3)
-        a.metric("Total occurrences", len(results))
-        b.metric("Documents with matches", matched_docs)
-        c.metric("Search terms", len(st.session_state.get("latest_queries", [])))
-        st.dataframe(df, use_container_width=True, hide_index=True)
-        csv_data = df.to_csv(index=False).encode("utf-8-sig")
-        st.download_button(
-            "Download all results as CSV", csv_data,
-            "all_occurrences.csv", "text/csv"
-        )
-        xlsx_data = export_excel(df)
-        st.download_button(
-            "Download all results as Excel", xlsx_data,
-            "all_occurrences.xlsx",
-            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-        )
-    elif "latest_results" in st.session_state:
-        st.info("No occurrences found for the latest search.")
+            success_count = 0
+
+            for uploaded_file in uploaded_files:
+
+                try:
+                    file_bytes = uploaded_file.getvalue()
+
+                    file_hash = calculate_hash(file_bytes)
+
+                    # Extract document content
+                    extracted_data = extract_document(
+                        uploaded_file.name,
+                        file_bytes
+                    )
+
+                    # Expected parser output:
+                    # List of dictionaries containing:
+                    # text, location
+
+                    if not extracted_data:
+                        st.warning(
+                            f"No readable text found in "
+                            f"{uploaded_file.name}"
+                        )
+                        continue
+
+                    # Save document using the database module
+                    add_document(
+                        filename=uploaded_file.name,
+                        file_hash=file_hash,
+                        extracted_data=extracted_data
+                    )
+
+                    success_count += 1
+
+                    st.success(
+                        f"Uploaded: {uploaded_file.name}"
+                    )
+
+                except Exception as e:
+
+                    st.error(
+                        f"Error processing {uploaded_file.name}: {e}"
+                    )
+
+            st.success(
+                f"Successfully processed {success_count} document(s)."
+            )
+
+
+# --------------------------------------------------
+# SEARCH DOCUMENTS
+# --------------------------------------------------
+
+elif page == "Search Documents":
+
+    st.header("🔎 Search Documents")
+
+    keyword = st.text_input(
+        "Enter keyword or phrase",
+        placeholder="Example: Artificial Intelligence"
+    )
+
+    case_sensitive = st.checkbox(
+        "Case-sensitive search",
+        value=False
+    )
+
+    show_context = st.checkbox(
+        "Show surrounding text",
+        value=True
+    )
+
+    context_length = st.slider(
+        "Context length",
+        min_value=30,
+        max_value=300,
+        value=100
+    )
+
+    if st.button("Search All Documents", type="primary"):
+
+        if not keyword.strip():
+
+            st.warning("Please enter a keyword.")
+
+        else:
+
+            try:
+
+                documents = list_documents()
+
+                all_results = []
+
+                total_occurrences = 0
+
+                with st.spinner("Searching documents..."):
+
+                    for document in documents:
+
+                        document_id = document.get("id")
+                        filename = document.get("filename", "Unknown")
+
+                        # Extract stored text from database
+                        extracted_data = document.get(
+                            "extracted_data", []
+                        )
+
+                        for item in extracted_data:
+
+                            text = item.get("text", "")
+
+                            location = item.get(
+                                "location", "Unknown location"
+                            )
+
+                            matches = find_all_occurrences(
+                                text,
+                                keyword,
+                                case_sensitive
+                            )
+
+                            for match in matches:
+
+                                total_occurrences += 1
+
+                                if show_context:
+
+                                    snippet = get_context(
+                                        text,
+                                        match["start"],
+                                        match["end"],
+                                        context_length
+                                    )
+
+                                else:
+
+                                    snippet = text[
+                                        match["start"]:match["end"]
+                                    ]
+
+                                all_results.append({
+                                    "Document": filename,
+                                    "Location": location,
+                                    "Matched Text": match["matched_text"],
+                                    "Position": match["start"],
+                                    "Context": snippet
+                                })
+
+                # Save search history
+                save_search(
+                    keyword=keyword,
+                    results_count=total_occurrences
+                )
+
+                st.divider()
+
+                st.metric(
+                    "Total Occurrences Found",
+                    total_occurrences
+                )
+
+                st.metric(
+                    "Documents Searched",
+                    len(documents)
+                )
+
+                if all_results:
+
+                    st.success(
+                        f"Found {total_occurrences} occurrence(s)."
+                    )
+
+                    results_df = pd.DataFrame(all_results)
+
+                    st.subheader("Search Results")
+
+                    st.dataframe(
+                        results_df,
+                        use_container_width=True,
+                        hide_index=True
+                    )
+
+                    # Detailed highlighted results
+                    st.subheader("Highlighted Results")
+
+                    for index, result in enumerate(all_results, 1):
+
+                        with st.expander(
+                            f"{index}. {result['Document']} — "
+                            f"{result['Location']}"
+                        ):
+
+                            st.write(
+                                f"**Matched:** {result['Matched Text']}"
+                            )
+
+                            st.write(
+                                f"**Position:** {result['Position']}"
+                            )
+
+                            st.markdown(
+                                highlight_text(
+                                    result["Context"],
+                                    keyword,
+                                    case_sensitive
+                                )
+                            )
+
+                    # CSV export
+                    csv_data = results_df.to_csv(
+                        index=False
+                    ).encode("utf-8-sig")
+
+                    st.download_button(
+                        "Download CSV Results",
+                        data=csv_data,
+                        file_name="search_results.csv",
+                        mime="text/csv"
+                    )
+
+                    # Excel export
+                    excel_buffer = io.BytesIO()
+
+                    with pd.ExcelWriter(
+                        excel_buffer,
+                        engine="openpyxl"
+                    ) as writer:
+
+                        results_df.to_excel(
+                            writer,
+                            index=False,
+                            sheet_name="Search Results"
+                        )
+
+                    st.download_button(
+                        "Download Excel Results",
+                        data=excel_buffer.getvalue(),
+                        file_name="search_results.xlsx",
+                        mime=(
+                            "application/vnd.openxmlformats-officedocument."
+                            "spreadsheetml.sheet"
+                        )
+                    )
+
+                else:
+
+                    st.warning(
+                        f"No occurrence of '{keyword}' was found."
+                    )
+
+            except Exception as e:
+
+                st.error(f"Search error: {e}")
+
+
+# --------------------------------------------------
+# DOCUMENT LIBRARY
+# --------------------------------------------------
 
 elif page == "Document Library":
-    st.header("Document Library")
-    if not docs:
-        st.info("No documents uploaded yet.")
-    else:
-        for d in docs:
-            left, mid, right = st.columns([5, 2, 1])
-            left.write(f"**{d['name']}**")
-            mid.caption(f"{d['file_type'].upper()} · {d['file_size'] / 1024:.1f} KB")
-            if right.button("Delete", key=f"delete_{d['id']}"):
-                delete_document(d["id"])
-                st.success(f"Deleted {d['name']}")
-                st.rerun()
+
+    st.header("📁 Document Library")
+
+    try:
+
+        documents = list_documents()
+
+        if documents:
+
+            for document in documents:
+
+                filename = document.get(
+                    "filename", "Unknown"
+                )
+
+                document_id = document.get("id")
+
+                with st.expander(filename):
+
+                    st.write(
+                        f"Document ID: {document_id}"
+                    )
+
+                    st.write(
+                        f"File hash: {document.get('file_hash', 'N/A')}"
+                    )
+
+                    if st.button(
+                        f"Delete {filename}",
+                        key=f"delete_{document_id}"
+                    ):
+
+                        delete_document(document_id)
+
+                        st.success(
+                            f"{filename} deleted successfully."
+                        )
+
+                        st.rerun()
+
+        else:
+
+            st.info("Your document library is empty.")
+
+    except Exception as e:
+
+        st.error(f"Library error: {e}")
+
+
+# --------------------------------------------------
+# SEARCH HISTORY
+# --------------------------------------------------
 
 elif page == "Search History":
-    st.header("Search History")
-    history = search_history()
-    if history:
-        st.dataframe(pd.DataFrame(history), use_container_width=True, hide_index=True)
-    else:
-        st.info("No searches have been performed yet.")
 
-elif page == "Settings":
-    st.header("Settings")
-    st.write("This starter version stores its SQLite database and original uploads locally.")
-    st.warning(
-        "For Streamlit Community Cloud production use, configure durable external "
-        "storage. The app's local filesystem may be reset during redeployment or restart."
+    st.header("Search History")
+
+    try:
+
+        history = search_history()
+
+        if history:
+
+            history_df = pd.DataFrame(history)
+
+            st.dataframe(
+                history_df,
+                use_container_width=True,
+                hide_index=True
+            )
+
+        else:
+
+            st.info("No search history available.")
+
+    except Exception as e:
+
+        st.error(f"History error: {e}")
+
+
+# --------------------------------------------------
+# ABOUT
+# --------------------------------------------------
+
+elif page == "About":
+
+    st.header("About This Application")
+
+    st.write("""
+    **Smart Document Search System**
+
+    This application helps users search uploaded documents
+    and find all occurrences of keywords and phrases.
+
+    **Supported formats:**
+    - PDF
+    - Microsoft Word (DOCX)
+    - Microsoft Excel (XLSX)
+    - Text files (TXT)
+
+    **Main features:**
+    - Multiple document uploads
+    - Exact keyword and phrase search
+    - Find all occurrences
+    - Case-sensitive search
+    - Search result locations
+    - CSV and Excel export
+    - Document library
+    - Search history
+    """)
+
+    st.caption(
+        "Built with Python, Streamlit, SQLite and document parsing libraries."
     )
-    st.write("Groq API and semantic search are not included in this exact-search MVP.")
+
+
+# --------------------------------------------------
+# FOOTER
+# --------------------------------------------------
+
+st.divider()
+
+st.caption(
+    f"Smart Document Search System | "
+    f"© {datetime.now().year}"
+)
