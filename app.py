@@ -23,7 +23,7 @@ from datetime import datetime
 # --------------------------------------------------
 
 try:
-    from database.db import (
+   from db import (
         init_db,
         add_document,
         list_documents,
